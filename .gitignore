@@ -1,0 +1,20 @@
+# Data folders
+Features/
+Features_SAM40/
+Preprocessed/
+Preprocessed_SAM40/
+STEW Dataset/
+sam40/
+
+# Temp files and directories
+__pycache__/
+*.log
+_tmp_*
+tmp_*
+loso_metrics_tmp.json
+run_files.txt
+.ipynb_checkpoints/
+.DS_Store
+
+# Results (if any are temp, but user wants final results pushed)
+# We will NOT ignore results unless they are explicitly temp.

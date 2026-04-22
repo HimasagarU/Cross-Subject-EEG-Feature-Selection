@@ -1,0 +1,19 @@
+SAM40 full pipeline (W1-only, no SWD dependency)
+
+1) Preprocess SAM40 .mat trials with full staged flow (MAT->Raw->PreICA->ICA->AutoReject->FinalData)
+python sam40codes/sam40_preprocessing.py --input-folder sam40/filtered_data --output-folder Preprocessed_SAM40
+
+2) Extract SAM40 features (wide table, includes ratings from sam40/scales.xls when available)
+python sam40codes/sam40_feature_extraction.py --final-data-folder Preprocessed_SAM40/FinalData --out-file Features_SAM40/sam40_features_enhanced.parquet --n-jobs 8
+
+3) Cross-subject Wasserstein W1 selection on all features (SAM40, dynamic J threshold, no hard cap)
+python sam40codes/sam40_cross_subject_wasserstein_exploratory.py --input Features_SAM40/sam40_features_enhanced.parquet --output-dir Features_SAM40/Wasserstein --feature-source all --w1-j-threshold-mode dynamic --w1-j-quantile 0.75 --w1-preselect-top-k 0
+
+4) Redundancy pruning on W1 preselected candidate pool (SAM40)
+python sam40codes/sam40_redundancy_pruning_exploratory.py --input Features_SAM40/sam40_features_enhanced.parquet --output-dir Features_SAM40/Redundancy --candidate-source w1 --candidate-list Features_SAM40/Wasserstein/preselected_features_w1_for_redundancy.csv
+
+5) hboot biomarker validation (SAM40, W1 candidates default)
+python sam40codes/sam40_hboot_validation.py --input Features_SAM40/sam40_features_enhanced.parquet --output-dir Features_SAM40/Biomarker/Validation --candidate-mode w1 --methods hboot --n-boot 200 --loso-resamples 20 --fast-boot
+
+6) Standard LOSO classification (SAM40 native feature sets)
+python sam40codes/sam40_loso_classification.py --features Features_SAM40/sam40_features_enhanced.parquet --out Features_SAM40/Biomarker/Classifier_Training/TrainingLogs

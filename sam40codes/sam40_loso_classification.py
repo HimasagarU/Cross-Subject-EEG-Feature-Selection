@@ -1,0 +1,652 @@
+"""
+sam40_loso_classification.py
+============================
+Standard LOSO classification on SAM40 using SAM40-native precomputed feature sets.
+
+Feature sets loaded:
+- redundancy-pruned (SAM40 stage 3)
+- w1 (SAM40 stage 4)
+- hboot-w1 (SAM40 stage 5)
+- w1 union hboot-w1
+- w1 intersection hboot-w1
+
+This script does not run feature selection inside folds.
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import os
+os.environ["LOKY_MAX_CPU_COUNT"] = "1"
+os.environ["OMP_NUM_THREADS"] = "1"
+
+import shutil
+import time
+import warnings
+from datetime import datetime
+
+import joblib
+import matplotlib
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import seaborn as sns
+from sklearn.base import clone
+from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
+from sklearn.ensemble import AdaBoostClassifier, HistGradientBoostingClassifier, RandomForestClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import balanced_accuracy_score, confusion_matrix, roc_auc_score
+from sklearn.model_selection import LeaveOneGroupOut
+from sklearn.neighbors import KNeighborsClassifier
+from sklearn.preprocessing import StandardScaler
+from sklearn.svm import SVC
+
+matplotlib.use("Agg")
+warnings.filterwarnings("ignore")
+
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+RANDOM_SEED = 42
+
+META_COLS = [
+    "unique_id",
+    "file",
+    "task",
+    "subject",
+    "condition",
+    "target",
+    "trial",
+    "epoch_idx",
+    "channel",
+    "rating",
+    "rating_rest",
+    "rating_test",
+]
+
+DEFAULT_FEATURES = os.path.join(ROOT_DIR, "Features_SAM40", "sam40_features_enhanced.parquet")
+DEFAULT_OUT_DIR = os.path.join(ROOT_DIR, "Features_SAM40", "Biomarker", "Classifier_Training", "TrainingLogs")
+
+REDUNDANCY_FEATURES_FILE = os.path.join(ROOT_DIR, "Features_SAM40", "Redundancy", "selected_features_redundancy_pruned.csv")
+W1_FEATURES_FILE = os.path.join(ROOT_DIR, "Features_SAM40", "Wasserstein", "selected_features_w1.csv")
+HBOOT_W1_DIR = os.path.join(ROOT_DIR, "Features_SAM40", "Biomarker", "Validation", "w1")
+
+ALGORITHMS = [
+    (
+        "LogReg",
+        LogisticRegression(
+            solver="lbfgs",
+            class_weight="balanced",
+            random_state=RANDOM_SEED,
+            max_iter=2000,
+        ),
+    ),
+    (
+        "SVM",
+        SVC(kernel="rbf", probability=True, class_weight="balanced", random_state=RANDOM_SEED),
+    ),
+    ("RF", RandomForestClassifier(n_estimators=200, random_state=RANDOM_SEED, n_jobs=1)),
+    ("HistGB", HistGradientBoostingClassifier(random_state=RANDOM_SEED)),
+    ("AdaBoost", AdaBoostClassifier(random_state=RANDOM_SEED)),
+    ("LDA", LinearDiscriminantAnalysis()),
+    ("KNN", KNeighborsClassifier(n_neighbors=5, n_jobs=1)),
+]
+
+ENABLE_XGB = False
+if ENABLE_XGB:
+    try:
+        from xgboost import XGBClassifier  # type: ignore
+
+        ALGORITHMS.append(("XGB", XGBClassifier(random_state=RANDOM_SEED, eval_metric="logloss", n_jobs=1)))
+    except Exception:
+        pass
+
+NEEDS_STANDARD_SCALER = {"SVM", "LDA", "LogReg"}
+LABEL_MAP = {"hi": 1, "lo": 0}
+
+
+def log(msg: str) -> None:
+    print(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+def resolve_cli_path(path: str | None) -> str | None:
+    if path is None:
+        return None
+    if os.path.isabs(path):
+        return path
+    return os.path.normpath(os.path.join(ROOT_DIR, path))
+
+
+def load_features(path: str) -> pd.DataFrame:
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"Features file not found: {path}")
+    df = pd.read_parquet(path) if path.endswith(".parquet") else pd.read_csv(path)
+    if "condition" not in df.columns or "subject" not in df.columns:
+        raise ValueError("Input features must include condition and subject columns.")
+    df = df.copy()
+    df["condition"] = df["condition"].astype(str).str.strip().str.lower()
+    if "target" not in df.columns:
+        df["target"] = (df["condition"] == "hi").astype(int)
+    return df
+
+
+def load_feature_list_csv(path: str) -> list[str]:
+    if not path or not os.path.exists(path):
+        return []
+    fdf = pd.read_csv(path)
+    if fdf.empty:
+        return []
+    col = "feature" if "feature" in fdf.columns else fdf.columns[0]
+    return fdf[col].dropna().astype(str).tolist()
+
+
+def latest_hboot_file(base_dir: str, override_path: str | None = None) -> str | None:
+    if override_path:
+        override_path = resolve_cli_path(override_path)
+        return override_path if (override_path and os.path.exists(override_path)) else None
+    pattern = os.path.join(base_dir, "final_selected_features_w1_hboot_*.csv")
+    matches = glob.glob(pattern)
+    if not matches:
+        return None
+    return max(matches, key=os.path.getmtime)
+
+
+def safe_set_dirname(set_name: str) -> str:
+    return set_name.replace(" ", "_").replace("/", "_")
+
+
+def load_precomputed_feature_sets(feature_cols: list[str], hboot_w1_path: str | None = None, w1_limit: int = 100) -> dict[str, list[str]]:
+    feature_sets: dict[str, list[str]] = {}
+    feat_col_set = set(feature_cols)
+
+    # Load redundancy-pruned
+    red_feats = load_feature_list_csv(REDUNDANCY_FEATURES_FILE)
+    red_valid = [f for f in red_feats if f in feat_col_set]
+    if red_valid:
+        feature_sets["redundancy-pruned"] = red_valid
+        log(f"Loaded set 'redundancy-pruned': {len(red_valid)} features")
+    else:
+        log(f"WARN: Missing/empty set 'redundancy-pruned' at {REDUNDANCY_FEATURES_FILE}")
+
+    # Load W1 with cap
+    w1_path = W1_FEATURES_FILE
+    if os.path.exists(w1_path):
+        w1_df = pd.read_csv(w1_path)
+        col = "feature" if "feature" in w1_df.columns else w1_df.columns[0]
+        # Sort by delta_shift (descending) if available, then take top-N
+        if "delta_shift" in w1_df.columns:
+            w1_df = w1_df.sort_values("delta_shift", ascending=False)
+        w1_all = w1_df[col].dropna().astype(str).tolist()
+        w1_valid = [f for f in w1_all if f in feat_col_set]
+        if w1_limit and len(w1_valid) > w1_limit:
+            log(f"W1 has {len(w1_valid)} features, capping to top {w1_limit} by delta_shift")
+            w1_valid = w1_valid[:w1_limit]
+        if w1_valid:
+            feature_sets["w1"] = w1_valid
+            log(f"Loaded set 'w1': {len(w1_valid)} features")
+        else:
+            log(f"WARN: Missing/empty set 'w1' at {w1_path}")
+    else:
+        log(f"WARN: W1 file not found at {w1_path}")
+
+    hboot_file = latest_hboot_file(HBOOT_W1_DIR, hboot_w1_path)
+    hboot_feats = load_feature_list_csv(hboot_file) if hboot_file else []
+    hboot_valid = [f for f in hboot_feats if f in feat_col_set]
+    if hboot_valid:
+        feature_sets["hboot-w1"] = hboot_valid
+        log(f"Loaded set 'hboot-w1': {len(hboot_valid)} features")
+    else:
+        log("WARN: Missing/empty set 'hboot-w1'")
+
+    w1_feats = feature_sets.get("w1", [])
+    if w1_feats and hboot_valid:
+        union_feats = sorted(set(w1_feats) | set(hboot_valid))
+        inter_feats = sorted(set(w1_feats) & set(hboot_valid))
+        feature_sets["w1 union hboot-w1"] = union_feats
+        feature_sets["w1 intersection hboot-w1"] = inter_feats
+        log(f"Loaded set 'w1 union hboot-w1': {len(union_feats)} features")
+        log(f"Loaded set 'w1 intersection hboot-w1': {len(inter_feats)} features")
+
+    return feature_sets
+
+
+def prepare_wide_features(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    meta_present = [c for c in META_COLS if c in df.columns and c != "channel"]
+
+    if "channel" in df.columns:
+        if "unique_id" not in df.columns:
+            df = df.copy()
+            if "file" in df.columns and "epoch_idx" in df.columns:
+                df["unique_id"] = df["file"].astype(str) + "_" + df["epoch_idx"].astype(str)
+                meta_present = list(set(meta_present + ["unique_id"]))
+            else:
+                raise ValueError("Cannot pivot narrow data without unique_id or file+epoch_idx.")
+
+        num_cols = [c for c in df.select_dtypes(include=[np.number]).columns if c not in META_COLS]
+        pv = df.set_index(meta_present + ["channel"])[num_cols].unstack("channel")
+        pv.columns = [f"{ch}_{feat}" for feat, ch in pv.columns]
+        pv = pv.reset_index()
+
+        meta_df = pv[[c for c in pv.columns if c in META_COLS]].reset_index(drop=True)
+        feat_df = pv.drop(columns=[c for c in pv.columns if c in META_COLS], errors="ignore")
+        feat_df = feat_df.select_dtypes(include=[np.number]).reset_index(drop=True)
+    else:
+        meta_df = df[[c for c in df.columns if c in META_COLS]].reset_index(drop=True)
+        feat_df = (
+            df.drop(columns=[c for c in df.columns if c in META_COLS], errors="ignore")
+            .select_dtypes(include=[np.number])
+            .reset_index(drop=True)
+        )
+
+    keep = [c for c in feat_df.columns if not any(kw in c.lower() for kw in ("riem", "cov", "riem__"))]
+    feat_df = feat_df[keep]
+    return feat_df.reset_index(drop=True), meta_df.reset_index(drop=True)
+
+
+class SubjectRobustScaler:
+    def __init__(self):
+        self._means = {}
+        self._stds = {}
+        self._glob_mean = None
+        self._glob_std = None
+        self.feat_cols: list[str] = []
+
+    def fit(self, X_df: pd.DataFrame) -> "SubjectRobustScaler":
+        self.feat_cols = [
+            c
+            for c in X_df.columns
+            if c not in ("subject", "condition", "task", "trial", "target", "epoch_idx")
+        ]
+
+        baseline_df = X_df[X_df["condition"] == "lo"]
+        if baseline_df.empty:
+            baseline_df = X_df
+
+        self._glob_mean = baseline_df[self.feat_cols].mean()
+        self._glob_std = baseline_df[self.feat_cols].std(ddof=1).replace(0, 1.0)
+
+        for subj in X_df["subject"].dropna().unique():
+            sub_base = X_df[(X_df["subject"] == subj) & (X_df["condition"] == "lo")][self.feat_cols]
+            if sub_base.empty:
+                sub_base = X_df[X_df["subject"] == subj][self.feat_cols]
+            self._means[subj] = sub_base.mean()
+            self._stds[subj] = sub_base.std(ddof=1).replace(0, 1.0)
+
+        return self
+
+    def transform(self, X_df: pd.DataFrame) -> pd.DataFrame:
+        out = X_df.copy()
+        for subj in out["subject"].dropna().unique():
+            mask = out["subject"] == subj
+            mu = self._means.get(subj, self._glob_mean)
+            sigma = self._stds.get(subj, self._glob_std)
+            out.loc[mask, self.feat_cols] = (out.loc[mask, self.feat_cols] - mu) / sigma
+
+        out = out.replace([np.inf, -np.inf], np.nan).fillna(0.0)
+        return out
+
+
+def plot_cm(cm: np.ndarray, labels: list[str], path: str, title: str) -> None:
+    fig, ax = plt.subplots(figsize=(4, 4))
+    ax.imshow(cm, cmap=plt.cm.Blues)
+    ticks = np.arange(len(labels))
+    ax.set_xticks(ticks)
+    ax.set_yticks(ticks)
+    ax.set_xticklabels(labels, rotation=45)
+    ax.set_yticklabels(labels)
+    ax.set_xlabel("Predicted")
+    ax.set_ylabel("True")
+    ax.set_title(title)
+    thresh = cm.max() / 2 if cm.max() > 0 else 0
+    for i in range(cm.shape[0]):
+        for j in range(cm.shape[1]):
+            ax.text(j, i, int(cm[i, j]), ha="center", va="center", color="white" if cm[i, j] > thresh else "black")
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
+def process_single_fold(
+    fold_i: int,
+    train_idx: np.ndarray,
+    test_idx: np.ndarray,
+    df: pd.DataFrame,
+    out_dir: str,
+    feature_sets: dict[str, list[str]],
+    zip_folds: bool,
+    keep_folds: bool,
+) -> tuple[int, list[dict]]:
+    summary: list[dict] = []
+    t0 = time.time()
+
+    train_df = df.iloc[train_idx].reset_index(drop=True)
+    test_df = df.iloc[test_idx].reset_index(drop=True)
+    test_subj = int(test_df["subject"].iloc[0])
+    fold_dir = os.path.join(out_dir, f"fold_{fold_i:02d}_subj_{test_subj}")
+
+    if os.path.isdir(fold_dir):
+        shutil.rmtree(fold_dir)
+    os.makedirs(fold_dir, exist_ok=True)
+
+    log(f"Fold {fold_i:02d} | test_subject={test_subj}")
+
+    train_feat, train_meta = prepare_wide_features(train_df)
+    test_feat, test_meta = prepare_wide_features(test_df)
+
+    meta_keep = [c for c in ["subject", "condition", "task", "trial"] if c in train_meta.columns]
+    train_wide = train_meta[meta_keep].copy()
+    test_wide = test_meta[meta_keep].copy()
+
+    for c in train_feat.columns:
+        train_wide[c] = train_feat[c].values
+    for c in test_feat.columns:
+        test_wide[c] = test_feat[c].values
+
+    for fs_name, preset_feats in feature_sets.items():
+        feats = [f for f in preset_feats if f in train_wide.columns and f in test_wide.columns]
+        if len(feats) < 3:
+            continue
+
+        strat_dir = os.path.join(fold_dir, safe_set_dirname(fs_name))
+        os.makedirs(strat_dir, exist_ok=True)
+        pd.Series(feats, name="feature").to_csv(os.path.join(strat_dir, "selected_features.csv"), index=False)
+
+        train_sel = train_wide[meta_keep + feats].copy()
+        test_sel = test_wide[meta_keep + feats].copy()
+
+        scaler = SubjectRobustScaler().fit(train_sel)
+        train_norm = scaler.transform(train_sel)
+        test_norm = scaler.transform(test_sel)
+
+        y_train = train_norm["condition"].map(LABEL_MAP).astype(int).values
+        y_test = test_norm["condition"].map(LABEL_MAP).astype(int).values
+
+        if np.unique(y_train).size < 2 or np.unique(y_test).size < 2:
+            continue
+
+        X_train = np.nan_to_num(train_norm[feats].to_numpy(dtype=float))
+        X_test = np.nan_to_num(test_norm[feats].to_numpy(dtype=float))
+
+        idx_hi = np.where(y_train == 1)[0]
+        idx_lo = np.where(y_train == 0)[0]
+        n_min = min(len(idx_hi), len(idx_lo))
+        if n_min < 5:
+            continue
+
+        rng = np.random.default_rng(RANDOM_SEED + fold_i)
+        sel_hi = rng.choice(idx_hi, n_min, replace=False)
+        sel_lo = rng.choice(idx_lo, n_min, replace=False)
+        sel_idx = np.concatenate([sel_hi, sel_lo])
+        rng.shuffle(sel_idx)
+
+        X_train_b = X_train[sel_idx]
+        y_train_b = y_train[sel_idx]
+
+        scaler_std = StandardScaler().fit(X_train_b)
+
+        for model_name, model in ALGORITHMS:
+            try:
+                clf = clone(model)
+                if model_name in NEEDS_STANDARD_SCALER:
+                    Xtr = scaler_std.transform(X_train_b)
+                    Xte = scaler_std.transform(X_test)
+                else:
+                    Xtr = X_train_b
+                    Xte = X_test
+
+                clf.fit(Xtr, y_train_b)
+                pred = clf.predict(Xte)
+                ba = balanced_accuracy_score(y_test, pred)
+
+                auc = np.nan
+                if np.unique(y_test).size == 2 and hasattr(clf, "predict_proba"):
+                    auc = float(roc_auc_score(y_test, clf.predict_proba(Xte)[:, 1]))
+
+                cm = confusion_matrix(y_test, pred)
+                plot_cm(cm, ["lo", "hi"], os.path.join(strat_dir, f"cm_{model_name}.png"), f"{fs_name} | {model_name}")
+                joblib.dump(clf, os.path.join(strat_dir, f"model_{model_name}.joblib"))
+
+                summary.append(
+                    {
+                        "fold": fold_i,
+                        "test_subject": test_subj,
+                        "feature_set": fs_name,
+                        "n_features": len(feats),
+                        "model": model_name,
+                        "balanced_acc": round(float(ba), 4),
+                        "auc": round(float(auc), 4) if np.isfinite(auc) else np.nan,
+                        "n_train": int(len(Xtr)),
+                        "n_test": int(len(Xte)),
+                    }
+                )
+            except Exception as exc:
+                log(f"[{fs_name}] {model_name} failed: {exc}")
+
+    with open(os.path.join(fold_dir, "fold_complete.json"), "w", encoding="utf-8") as fh:
+        json.dump({
+            "fold": int(fold_i),
+            "test_subject": int(test_subj),
+            "n_results": len(summary),
+            "results": summary
+        }, fh, indent=2)
+
+    if zip_folds:
+        zip_path = shutil.make_archive(fold_dir, "zip", fold_dir)
+        log(f"Fold {fold_i:02d} zipped to {zip_path}")
+        if not keep_folds:
+            shutil.rmtree(fold_dir)
+
+    log(f"Fold {fold_i:02d} done in {time.time() - t0:.1f}s")
+    return fold_i, summary
+
+
+def is_fold_completed(out_dir: str, fold_i: int, test_subj: int, zip_folds: bool) -> bool:
+    fold_base = os.path.join(out_dir, f"fold_{fold_i:02d}_subj_{test_subj}")
+    marker = os.path.join(fold_base, "fold_complete.json")
+    if zip_folds and os.path.exists(fold_base + ".zip"):
+        return True
+    return os.path.exists(marker)
+
+
+def train_loso(
+    df: pd.DataFrame,
+    out_dir: str,
+    zip_folds: bool,
+    keep_folds: bool,
+    hboot_w1_path: str | None,
+    resume: bool = False,
+    task_name: str | None = None,
+    w1_limit: int = 100,
+) -> pd.DataFrame | None:
+    os.makedirs(out_dir, exist_ok=True)
+
+    feat_df, _ = prepare_wide_features(df)
+    feature_sets = load_precomputed_feature_sets(list(feat_df.columns), hboot_w1_path=hboot_w1_path, w1_limit=w1_limit)
+    if not feature_sets:
+        log("No feature sets available. Run SAM40 redundancy/W1/hboot stages first.")
+        return None
+
+    groups = df["subject"].to_numpy()
+    logo = LeaveOneGroupOut()
+    all_splits = list(logo.split(df, groups=groups))
+
+    if resume:
+        pending = []
+        skipped = 0
+        for fold_i, (train_idx, test_idx) in enumerate(all_splits):
+            test_subj = int(df.iloc[test_idx]["subject"].iloc[0])
+            if is_fold_completed(out_dir, fold_i, test_subj, zip_folds=zip_folds):
+                skipped += 1
+                continue
+            pending.append((fold_i, (train_idx, test_idx)))
+        splits = pending
+        log(f"Resume mode: skipped {skipped} completed folds; pending folds={len(splits)}")
+    else:
+        splits = [(fold_i, (tr, te)) for fold_i, (tr, te) in enumerate(all_splits)]
+
+    fold_results = []
+    for fold_i, (train_idx, test_idx) in splits:
+        fold_results.append(
+            process_single_fold(
+                fold_i=fold_i,
+                train_idx=train_idx,
+                test_idx=test_idx,
+                df=df,
+                out_dir=out_dir,
+                feature_sets=feature_sets,
+                zip_folds=zip_folds,
+                keep_folds=keep_folds,
+            )
+        )
+
+    all_rows: list[dict] = []
+    
+    
+    summary_filename = "sam40_loso_summary.csv" if not task_name else f"sam40_loso_summary_{task_name}.csv"
+    
+    # If resuming, load existing results first
+    if resume:
+        summary_path = os.path.join(out_dir, summary_filename)
+        if os.path.exists(summary_path):
+            try:
+                old_df = pd.read_csv(summary_path)
+                # Filter out folds we just processed
+                processed_folds = [f[0] for f in splits]
+                old_df = old_df[~old_df["fold"].isin(processed_folds)]
+                all_rows.extend(old_df.to_dict(orient="records"))
+                log(f"Merged {len(old_df)} existing results.")
+            except Exception as e:
+                log(f"Warning: Could not load existing summary: {e}")
+
+    for _, rows in sorted(fold_results, key=lambda x: x[0]):
+        all_rows.extend(rows)
+
+    if not all_rows:
+        log("No results collected.")
+        return None
+
+    summary_df = pd.DataFrame(all_rows).sort_values(["fold", "test_subject", "feature_set", "model"]).reset_index(drop=True)
+    summary_path = os.path.join(out_dir, summary_filename)
+    summary_df.to_csv(summary_path, index=False)
+
+    agg = (
+        summary_df.groupby(["feature_set", "model"])["balanced_acc"]
+        .agg(mean="mean", std="std", n="count")
+        .reset_index()
+    )
+    agg_filename = "sam40_loso_aggregate.csv" if not task_name else f"sam40_loso_aggregate_{task_name}.csv"
+    agg_path = os.path.join(out_dir, agg_filename)
+    agg.to_csv(agg_path, index=False)
+
+    try:
+        sns.set_theme(style="whitegrid", context="paper")
+        fig, ax = plt.subplots(figsize=(8, 4))
+        sns.boxplot(data=summary_df, x="feature_set", y="balanced_acc", hue="model", ax=ax)
+        ax.axhline(0.5, ls="--", color="gray", lw=1)
+        ax.set_title(f"SAM40 LOSO Summary{f' ({task_name})' if task_name else ''}")
+        ax.set_ylabel("Balanced Accuracy")
+        ax.set_xlabel("Feature Set")
+        ax.legend(title="Model", bbox_to_anchor=(1.02, 1), loc="upper left")
+        plt.tight_layout()
+        plot_filename = "sam40_loso_summary_boxplot.png" if not task_name else f"sam40_loso_summary_boxplot_{task_name}.png"
+        plt.savefig(os.path.join(out_dir, plot_filename), dpi=300)
+        plt.close()
+    except Exception as exc:
+        log(f"Plot error: {exc}")
+
+    log(f"Saved summary: {summary_path}")
+    log(f"Saved aggregate: {agg_path}")
+    return summary_df
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="SAM40 LOSO classification with precomputed feature sets")
+    parser.add_argument("--features", default=DEFAULT_FEATURES, help="Path to sam40_features_enhanced.parquet")
+    parser.add_argument("--out", default=DEFAULT_OUT_DIR, help="Output directory")
+    parser.add_argument("--no-zip", dest="zip_folds", action="store_false", default=True, help="Do not zip fold folders")
+    parser.add_argument("--keep-folds", action="store_true", default=False, help="Keep fold folders after zipping")
+    parser.add_argument("--hboot-w1-path", default=None, help="Optional explicit path to hboot-w1 feature CSV")
+    parser.add_argument("--resume", action="store_true", default=False, help="Resume from previous incomplete run")
+    parser.add_argument("--by-task", action="store_true", default=False, help="Run classification per-task and average")
+    parser.add_argument("--w1-limit", type=int, default=100, help="Cap W1 feature set to top-N by delta_shift (default: 100)")
+    args = parser.parse_args()
+
+    features_path = resolve_cli_path(args.features)
+    out_dir = resolve_cli_path(args.out)
+    hboot_path = resolve_cli_path(args.hboot_w1_path)
+
+    df = load_features(features_path)
+    
+    if args.by_task:
+        hi_tasks = [t for t in df["task"].dropna().unique() if str(t).lower().strip() not in ("relax", "rest")]
+        log(f"Detected hi tasks: {hi_tasks}")
+        all_task_summaries = []
+        for t_name in hi_tasks:
+            log(f"--- Running LOSO for task: {t_name} vs relax ---")
+            task_df = df[df["task"].str.lower().str.strip().isin([str(t_name).lower(), "relax", "rest"])].reset_index(drop=True)
+            task_out_dir = os.path.join(out_dir, f"Task_{t_name}")
+            os.makedirs(task_out_dir, exist_ok=True)
+            summary_df = train_loso(
+                df=task_df,
+                out_dir=task_out_dir,
+                zip_folds=bool(args.zip_folds),
+                keep_folds=bool(args.keep_folds),
+                hboot_w1_path=hboot_path,
+                resume=bool(args.resume),
+                task_name=t_name,
+                w1_limit=args.w1_limit,
+            )
+            if summary_df is not None and not summary_df.empty:
+                summary_df["eval_task"] = t_name
+                all_task_summaries.append(summary_df)
+                
+        if all_task_summaries:
+            master_df = pd.concat(all_task_summaries, ignore_index=True)
+            # Pool/average results across tasks per subject/model/feature_set
+            pooled_agg = (
+                master_df.groupby(["feature_set", "model", "test_subject"])
+                .agg(balanced_acc=("balanced_acc", "mean"), auc=("auc", "mean"))
+                .reset_index()
+            )
+            pooled_summary_path = os.path.join(out_dir, "sam40_loso_task_averaged_summary.csv")
+            pooled_agg.to_csv(pooled_summary_path, index=False)
+            
+            final_agg = (
+                pooled_agg.groupby(["feature_set", "model"])
+                .agg(mean=("balanced_acc", "mean"), std=("balanced_acc", "std"), n=("balanced_acc", "count"))
+                .reset_index()
+            )
+            final_agg_path = os.path.join(out_dir, "sam40_loso_task_averaged_aggregate.csv")
+            final_agg.to_csv(final_agg_path, index=False)
+            
+            try:
+                sns.set_theme(style="whitegrid", context="paper")
+                fig, ax = plt.subplots(figsize=(8, 4))
+                sns.boxplot(data=pooled_agg, x="feature_set", y="balanced_acc", hue="model", ax=ax)
+                ax.axhline(0.5, ls="--", color="gray", lw=1)
+                ax.set_title("SAM40 LOSO Task-Averaged Summary")
+                ax.set_ylabel("Balanced Accuracy")
+                ax.set_xlabel("Feature Set")
+                ax.legend(title="Model", bbox_to_anchor=(1.02, 1), loc="upper left")
+                plt.tight_layout()
+                plt.savefig(os.path.join(out_dir, "sam40_loso_task_averaged_boxplot.png"), dpi=300)
+                plt.close()
+            except Exception as exc:
+                log(f"Plot error: {exc}")
+            log(f"Saved pooled summary to {pooled_summary_path}")
+            
+    else:
+        train_loso(
+            df=df,
+            out_dir=out_dir,
+            zip_folds=bool(args.zip_folds),
+            keep_folds=bool(args.keep_folds),
+            hboot_w1_path=hboot_path,
+            resume=bool(args.resume),
+            w1_limit=args.w1_limit,
+        )
+
+
+if __name__ == "__main__":
+    main()
