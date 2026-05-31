@@ -94,3 +94,27 @@ All intermediate files, features, models, plots, and logs are saved within their
 - `sam40/runs/loso_standard/outputs/`
 
 To completely reset the pipeline, simply delete the `runs/` directory inside `stew/` or `sam40/`. The raw data in `raw/` will remain untouched.
+
+---
+
+## Results Summary (Balanced Accuracy & ROC-AUC)
+
+The tables below summarize the mean **Balanced Accuracy** and **ROC-AUC** achieved across our standard and leakage-free classification setups, comparing Untuned vs Tuned settings. 
+
+### STEW Dataset
+
+| Model | Standard (Untuned) | Standard (Tuned) | Leakage-Free (Untuned) | Leakage-Free (Tuned) |
+|:---|:---:|:---:|:---:|:---:|
+| **LDA** | **0.770 (0.874)** | 0.744 (0.878) | 0.649 (0.864) | *Pending* |
+| **LogRegL1** | 0.757 (0.873) | **0.747 (0.881)** | **0.656 (0.852)** | *Pending* |
+| **Random Forest** | 0.712 (0.849) | 0.739 (0.845) | 0.582 (0.764) | *Pending* |
+| **LightGBM** | 0.717 (0.830) | 0.729 (0.846) | 0.540 (0.734) | *Pending* |
+
+### SAM40 Dataset
+
+| Model | Standard (Untuned) | Standard (Tuned) | Leakage-Free (Untuned) | Leakage-Free (Tuned) |
+|:---|:---:|:---:|:---:|:---:|
+| **LDA** | 0.600 (0.673) | 0.595 (0.671) | 0.596 (0.723) | *Pending* |
+| **LogRegL1** | **0.605 (0.672)** | **0.603 (0.673)** | **0.601 (0.724)** | *Pending* |
+| **Random Forest** | 0.583 (0.620) | 0.592 (0.632) | 0.532 (0.621) | *Pending* |
+| **LightGBM** | 0.569 (0.602) | 0.588 (0.634) | 0.527 (0.618) | *Pending* |
