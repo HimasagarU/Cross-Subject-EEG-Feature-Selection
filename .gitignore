@@ -1,11 +1,3 @@
-# Data folders
-Features/
-Features_SAM40/
-Preprocessed/
-Preprocessed_SAM40/
-STEW Dataset/
-sam40/
-
 # Temp files and directories
 __pycache__/
 *.log
@@ -16,5 +8,31 @@ run_files.txt
 .ipynb_checkpoints/
 .DS_Store
 
+# Virtual Environments
+venv/
+env/
+.env
+
+# Large Raw Datasets
+sam40/raw/
+stew/raw/
+"STEW Dataset/"
+"Raw_SAM40/"
+
+# Pipeline Outputs & Runs (Large generated files)
+sam40/runs/
+stew/runs/
+sam40/registry/
+stew/registry/
+
+# Specific large extensions to always ignore
+*.fif
+*.parquet
+*.mat
+*.zip
+*.joblib
+
 # Results (if any are temp, but user wants final results pushed)
 # We will NOT ignore results unless they are explicitly temp.
+stew_restructuring_plan.md
+next_plan.md
