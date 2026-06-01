@@ -58,7 +58,7 @@ from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
 from sklearn.ensemble import AdaBoostClassifier, HistGradientBoostingClassifier, RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import balanced_accuracy_score, confusion_matrix, roc_auc_score
-from sklearn.model_selection import LeaveOneGroupOut
+from sklearn.model_selection import LeaveOneGroupOut, GroupKFold, GridSearchCV
 from sklearn.neighbors import KNeighborsClassifier
 from sklearn.preprocessing import StandardScaler
 from sklearn.svm import SVC
@@ -241,7 +241,7 @@ class SubjectRobustScaler:
         self.feat_cols: Optional[List[str]] = None
 
     def fit(self, X_df: pd.DataFrame) -> "SubjectRobustScaler":
-        self.feat_cols = [c for c in X_df.columns if c not in ("subject", "condition", "task")]
+        self.feat_cols = [c for c in X_df.columns if c not in META_COLS and c != "target"]
         baseline_df = X_df[X_df["condition"] == "lo"]
         if baseline_df.empty:
             log("[SCALE-WARN] No 'lo' condition found in training set. Falling back to full training data.")
@@ -333,6 +333,8 @@ def is_fold_completed(out_dir: str, fold_i: int, test_subj: int, zip_folds: bool
     return os.path.exists(marker)
 
 
+
+
 def process_single_fold(
     fold_i: int,
     train_idx: np.ndarray,
@@ -342,142 +344,178 @@ def process_single_fold(
     feature_sets: Dict[str, List[str]],
     zip_folds: bool = True,
     keep_folds: bool = False,
+    tune: bool = False,
 ) -> Tuple[int, List[dict]]:
-    summary: List[dict] = []
-    t0 = time.time()
+    folds_dir = os.path.join(out_dir, "folds")
+    zips_dir = os.path.join(out_dir, "zips")
+    test_subj = int(df.iloc[test_idx]["subject"].iloc[0])
+    fold_dir = os.path.join(folds_dir, f"fold_{fold_i:02d}_subj_{test_subj}")
+    ensure_dir(fold_dir)
+
+    log(f"--- FOLD {fold_i:02d} | Test Subject: {test_subj} | Tune={tune} ---")
 
     train_df = df.iloc[train_idx].reset_index(drop=True)
     test_df = df.iloc[test_idx].reset_index(drop=True)
-    test_subj = int(test_df["subject"].iloc[0])
 
-    folds_dir = os.path.join(out_dir, "folds")
-    zips_dir = os.path.join(out_dir, "zips")
-    fold_dir = os.path.join(folds_dir, f"fold_{fold_i:02d}_subj_{test_subj}")
+    # SubjectRobustScaler to scale train and test
+    scaler = SubjectRobustScaler()
+    train_scaled = scaler.fit_transform(train_df)
+    test_scaled = scaler.transform(test_df)
 
-    if os.path.isdir(fold_dir):
-        shutil.rmtree(fold_dir)
-    os.makedirs(fold_dir, exist_ok=True)
+    # Balance classes by undersampling the scaled training data.
+    # Keep metadata (subject, condition, target) intact by balancing on indices.
+    counts = train_scaled["target"].value_counts()
+    minority = counts.min()
+    rng = np.random.default_rng(RANDOM_SEED)
+    idx_parts = []
+    for cls in sorted(counts.index.tolist()):
+        cls_idx = train_scaled[train_scaled["target"] == cls].index.to_numpy()
+        if len(cls_idx) > minority:
+            cls_idx = rng.choice(cls_idx, size=minority, replace=False)
+        idx_parts.append(cls_idx)
+    bal_idx = np.concatenate(idx_parts)
+    rng.shuffle(bal_idx)
+    train_bal = train_scaled.loc[bal_idx].reset_index(drop=True)
 
-    log(f"\n{'='*60}")
-    log(f"Fold {fold_i:02d} | test_subject={test_subj} | train_subjects={train_df['subject'].nunique()}")
-
-    train_feat, train_meta = prepare_wide_features(train_df)
-    test_feat, test_meta = prepare_wide_features(test_df)
-    meta_keep = [c for c in ["subject", "condition", "task"] if c in train_meta.columns]
-
-    train_wide = train_meta[meta_keep].copy()
-    for c in train_feat.columns:
-        train_wide[c] = train_feat[c].values
-
-    test_wide = test_meta[meta_keep].copy()
-    for c in test_feat.columns:
-        if c in test_feat.columns:
-            test_wide[c] = test_feat[c].values
+    summary = []
 
     for fs_name, preset_feats in feature_sets.items():
-        feats = [f for f in preset_feats if f in train_wide.columns and f in test_wide.columns]
-        if len(feats) < 3:
-            log(f"  [{fs_name}] Too few usable features ({len(feats)}) — skip.")
+        fs_cols = [c for c in preset_feats if c in train_scaled.columns]
+        if not fs_cols:
+            log(f"  Feature set '{fs_name}' has 0 matching features in DataFrame!")
             continue
 
-        strat_dir = os.path.join(fold_dir, safe_dirname(fs_name))
-        os.makedirs(strat_dir, exist_ok=True)
-        pd.Series(feats).to_csv(os.path.join(strat_dir, "selected_features.csv"), index=False)
+        fs_fold_dir = os.path.join(fold_dir, safe_dirname(fs_name))
+        ensure_dir(fs_fold_dir)
 
-        train_sel = train_wide[meta_keep + feats].copy()
-        test_sel = test_wide[meta_keep + feats].copy()
+        # Save selected feature list for this fold
+        pd.DataFrame({"feature": fs_cols}).to_csv(os.path.join(fs_fold_dir, "selected_features.csv"), index=False)
 
-        scaler = SubjectRobustScaler().fit(train_sel)
-        train_norm = scaler.transform(train_sel)
-        test_norm = scaler.transform(test_sel)
+        # Prepare matrices
+        Xtr_bal = train_bal[fs_cols].copy()
+        ytr_bal = train_bal["target"].copy()
+        sub_bal = train_bal["subject"].copy()
 
-        y_train = train_norm["condition"].map(LABEL_MAP).astype(int).values
-        y_test = test_norm["condition"].map(LABEL_MAP).astype(int).values
-        X_train = train_norm[feats].to_numpy(dtype=float)
-        X_test = test_norm[feats].to_numpy(dtype=float)
+        Xte = test_scaled[fs_cols].copy()
+        yte = test_scaled["target"].copy()
 
-        col_mu = np.nanmean(X_train, axis=0)
-        col_mu = np.where(np.isnan(col_mu), 0.0, col_mu)
-        X_train = np.where(np.isnan(X_train), col_mu[np.newaxis, :], X_train)
-        X_test = np.where(np.isnan(X_test), col_mu[np.newaxis, :], X_test)
+        for model_name, base_clf in ALGORITHMS:
+            # 1. Scaling for model (LDA & LogRegL1 need scaling)
+            if model_name in NEEDS_STANDARD_SCALER:
+                std_scaler = StandardScaler()
+                Xtr_train = std_scaler.fit_transform(Xtr_bal)
+                Xte_test = std_scaler.transform(Xte)
+                # save scaler
+                joblib.dump(std_scaler, os.path.join(fs_fold_dir, f"{model_name}_scaler.pkl"))
+            else:
+                Xtr_train = Xtr_bal.to_numpy()
+                Xte_test = Xte.to_numpy()
 
-        if len(np.unique(y_train)) < 2:
-            log(f"  [{fs_name}] Single-class train fold — skip.")
-            continue
+            # Ensure C-contiguous float64 memory layout to prevent OpenBLAS striding/GEMM segfaults on Windows
+            Xtr_train = np.ascontiguousarray(Xtr_train, dtype=float)
+            Xte_test = np.ascontiguousarray(Xte_test, dtype=float)
 
-        idx_hi = np.where(y_train == 1)[0]
-        idx_lo = np.where(y_train == 0)[0]
-        n_min = min(len(idx_hi), len(idx_lo))
-        if n_min < 5:
-            log(f"  [{fs_name}] Too few balanced samples (n={n_min}) — skip.")
-            continue
-
-        rng = np.random.default_rng(RANDOM_SEED + fold_i)
-        sel_hi = rng.choice(idx_hi, n_min, replace=False)
-        sel_lo = rng.choice(idx_lo, n_min, replace=False)
-        sel_idx = np.concatenate([sel_hi, sel_lo])
-        rng.shuffle(sel_idx)
-        X_train_b = X_train[sel_idx]
-        y_train_b = y_train[sel_idx]
-
-        log(f"  [{fs_name}] Balanced train shape: {X_train_b.shape}")
-
-        ss = StandardScaler().fit(X_train_b)
-
-        for model_name, clf in ALGORITHMS:
-            try:
-                t_m0 = time.time()
-                m = clone(clf)
-                if model_name in NEEDS_STANDARD_SCALER:
-                    Xtr = ss.transform(X_train_b)
-                    Xte = ss.transform(X_test)
+            # 2. Hyperparameter Tuning
+            if tune:
+                n_unique_groups = len(np.unique(sub_bal))
+                inner_cv = GroupKFold(n_splits=min(5, n_unique_groups))
+                
+                if model_name == "LDA":
+                    estimator = LinearDiscriminantAnalysis(solver='lsqr')
+                    param_grid = {"shrinkage": [None, "auto", 0.1, 0.5, 0.9]}
+                elif model_name == "LogRegL1":
+                    estimator = LogisticRegression(penalty="l1", solver="liblinear", class_weight="balanced", random_state=RANDOM_SEED, max_iter=2000)
+                    param_grid = {"C": [0.01, 0.1, 1.0, 10.0]}
+                elif model_name == "RF":
+                    estimator = RandomForestClassifier(n_estimators=200, random_state=RANDOM_SEED, n_jobs=1)
+                    param_grid = {"max_depth": [5, 10, None], "min_samples_split": [2, 5, 10]}
+                elif model_name == "LightGBM":
+                    estimator = LGBMClassifier(random_state=RANDOM_SEED, verbosity=-1, n_jobs=1)
+                    param_grid = {"learning_rate": [0.01, 0.05, 0.1], "max_depth": [3, 5, -1]}
                 else:
-                    Xtr = X_train_b
-                    Xte = X_test
+                    raise ValueError(f"Unknown model name: {model_name}")
 
-                m.fit(Xtr, y_train_b)
-                y_pred = m.predict(Xte)
-                ba = balanced_accuracy_score(y_test, y_pred)
-
-                auc = np.nan
-                try:
-                    scores = predict_scores(m, Xte)
-                    auc = roc_auc_score(y_test, scores)
-                except Exception:
-                    pass
-
-                cm = confusion_matrix(y_test, y_pred, labels=[0, 1])
-                plot_confusion_matrix(cm, ["lo", "hi"], os.path.join(strat_dir, f"cm_{model_name}.png"), f"{fs_name} | {model_name}")
-                joblib.dump(m, os.path.join(strat_dir, f"model_{model_name}.joblib"))
-
-                summary.append(
-                    {
-                        "fold": fold_i,
-                        "test_subject": test_subj,
-                        "feature_set": fs_name,
-                        "n_features": len(feats),
-                        "model": model_name,
-                        "balanced_acc": round(float(ba), 4),
-                        "auc": round(float(auc), 4) if np.isfinite(auc) else np.nan,
-                        "n_train": int(len(Xtr)),
-                        "n_test": int(len(Xte)),
-                    }
+                grid = GridSearchCV(
+                    estimator=estimator,
+                    param_grid=param_grid,
+                    scoring="balanced_accuracy",
+                    cv=inner_cv,
+                    n_jobs=1,
                 )
-                t_m1 = time.time()
-                log(f"  [{fs_name}] {model_name:<8} BA={ba:.3f}" + (f" AUC={auc:.3f}" if np.isfinite(auc) else "") + f" ({t_m1 - t_m0:.1f}s)")
-            except Exception as e:
-                log(f"  [{fs_name}] {model_name} ERROR: {e}")
+                grid.fit(Xtr_train, ytr_bal, groups=sub_bal)
+                clf = grid.best_estimator_
+                best_params = grid.best_params_
+                log(f"    [{fs_name} | {model_name}] Best Params: {best_params}")
+            else:
+                best_params = {}
+                clf = clone(base_clf)
+                clf.fit(Xtr_train, ytr_bal)
 
-    elapsed = time.time() - t0
-    log(f"Fold {fold_i} done in {elapsed:.1f}s")
+            # 3. Decision threshold tuning (tune on train predictions)
+            train_scores = predict_scores(clf, Xtr_train)
+            if tune:
+                threshold_grid = [0.3, 0.35, 0.4, 0.45, 0.5, 0.55, 0.6, 0.65, 0.7]
+                best_thresh = 0.5
+                best_train_acc = -1.0
+                for th in threshold_grid:
+                    train_preds = (train_scores >= th).astype(int)
+                    train_acc = balanced_accuracy_score(ytr_bal, train_preds)
+                    if train_acc > best_train_acc:
+                        best_train_acc = train_acc
+                        best_thresh = th
+                log(f"    [{fs_name} | {model_name}] Best Threshold: {best_thresh:.2f} (Train Acc: {best_train_acc:.4f})")
+            else:
+                best_thresh = 0.5
 
+            # 4. Save trained model
+            joblib.dump(clf, os.path.join(fs_fold_dir, f"{model_name}_model.pkl"))
+
+            # 5. Evaluate on test fold
+            test_scores = predict_scores(clf, Xte_test)
+            preds = (test_scores >= best_thresh).astype(int)
+
+            bal_acc = float(balanced_accuracy_score(yte, preds))
+            try:
+                if len(np.unique(yte)) > 1:
+                    auc_val = float(roc_auc_score(yte, test_scores))
+                else:
+                    auc_val = 0.5
+            except Exception:
+                auc_val = 0.5
+
+            cm = confusion_matrix(yte, preds, labels=[0, 1])
+            tn, fp, fn, tp = map(int, cm.ravel())
+
+            # Save confusion matrix plot and dict
+            plot_confusion_matrix(cm, ["lo", "hi"], os.path.join(fs_fold_dir, f"{model_name}_cm.png"), f"{model_name} Confusion Matrix")
+            
+            with open(os.path.join(fs_fold_dir, f"{model_name}_metrics.json"), "w", encoding="utf-8") as fh:
+                json.dump({
+                    "balanced_acc": bal_acc,
+                    "auc": auc_val,
+                    "confusion_matrix": cm.tolist(),
+                    "best_params": best_params,
+                    "best_threshold": best_thresh,
+                }, fh, indent=2)
+
+            summary.append({
+                "fold": int(fold_i),
+                "test_subject": int(test_subj),
+                "feature_set": fs_name,
+                "model": model_name,
+                "balanced_acc": bal_acc,
+                "auc": auc_val,
+                "tn": tn,
+                "fp": fp,
+                "fn": fn,
+                "tp": tp,
+                "best_params": json.dumps(best_params),
+                "best_threshold": float(best_thresh),
+            })
+
+    # Write completion marker for the fold
     with open(os.path.join(fold_dir, "fold_complete.json"), "w", encoding="utf-8") as fh:
-        json.dump({
-            "fold": int(fold_i),
-            "test_subject": test_subj,
-            "n_results": int(len(summary)),
-            "results": summary
-        }, fh, indent=2)
+        json.dump({"fold": int(fold_i), "test_subject": int(test_subj), "status": "completed"}, fh)
 
     if zip_folds:
         ensure_dir(zips_dir)
@@ -499,15 +537,20 @@ def train_loso(
     include_all_features: bool = False,
     resume: bool = False,
     features_path: str = DEFAULT_FEATURES,
+    tune: bool = False,
 ) -> None:
     ensure_dir(out_dir)
     init_file_logger(out_dir)
 
+    # Pivot narrow feature table to wide format once at the start of train_loso
+    log("Pivoting feature table to wide format...")
+    wide_feats, wide_meta = prepare_wide_features(df)
+    df = pd.concat([wide_meta, wide_feats], axis=1)
+
     feature_sets = load_precomputed_feature_sets(hboot_w1_path=hboot_w1_path)
 
     if include_all_features:
-        feat_df, _ = prepare_wide_features(df)
-        all_feats = [c for c in feat_df.columns if c not in ("subject", "condition", "task")]
+        all_feats = [c for c in wide_feats.columns if c not in ("subject", "condition", "task")]
         all_feats = [c for c in all_feats if not any(k in c.lower() for k in ("riem", "cov", "riem__"))]
         if all_feats:
             feature_sets["all-features"] = all_feats
@@ -565,6 +608,7 @@ def train_loso(
                     feature_sets=feature_sets,
                     zip_folds=zip_folds,
                     keep_folds=keep_folds,
+                    tune=tune,
                 )
             )
         except Exception as e:
@@ -690,6 +734,7 @@ def train_loso(
             "keep_folds": keep_folds,
             "include_all_features": include_all_features,
             "resume": resume,
+            "tune": tune,
         },
         "counts": {
             "subject_count": int(df["subject"].nunique()),
@@ -723,20 +768,26 @@ if __name__ == "__main__":
     parser.add_argument("--resume", action="store_true", default=False, help="Resume from incomplete folds")
     parser.add_argument("--include-all-features", action="store_true", default=False, help="Add full-feature baseline as a benchmark set")
     parser.add_argument("--exclude-subjects", type=str, default="", help="Comma-separated subject IDs to exclude")
+    parser.add_argument("--tune", action="store_true", default=False, help="Tune model hyperparameters and decision thresholds fold-locally")
     args = parser.parse_args()
 
     exclude_subjects = []
     if args.exclude_subjects.strip():
         exclude_subjects = [int(x) for x in args.exclude_subjects.split(",") if x.strip()]
 
+    out_dir = args.out
+    if args.tune and out_dir == DEFAULT_OUT_DIR:
+        out_dir = os.path.join(STEW_ROOT, "runs", "loso_standard_tuned")
+
     df = load_features(args.features, exclude_subjects=exclude_subjects)
     train_loso(
         df=df,
-        out_dir=args.out,
+        out_dir=out_dir,
         zip_folds=args.zip_folds,
         keep_folds=args.keep_folds,
         hboot_w1_path=args.hboot_w1_path,
         include_all_features=bool(args.include_all_features),
         resume=bool(args.resume),
         features_path=args.features,
+        tune=bool(args.tune),
     )

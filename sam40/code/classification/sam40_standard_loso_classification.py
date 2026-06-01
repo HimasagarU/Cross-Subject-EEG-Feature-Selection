@@ -38,7 +38,7 @@ from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
 from sklearn.ensemble import AdaBoostClassifier, HistGradientBoostingClassifier, RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import balanced_accuracy_score, confusion_matrix, roc_auc_score
-from sklearn.model_selection import LeaveOneGroupOut
+from sklearn.model_selection import LeaveOneGroupOut, GroupKFold, GridSearchCV
 from sklearn.neighbors import KNeighborsClassifier
 from sklearn.preprocessing import StandardScaler
 from sklearn.svm import SVC
@@ -226,11 +226,7 @@ class SubjectRobustScaler:
         self.feat_cols: list[str] = []
 
     def fit(self, X_df: pd.DataFrame) -> "SubjectRobustScaler":
-        self.feat_cols = [
-            c
-            for c in X_df.columns
-            if c not in ("subject", "condition", "task", "trial", "target", "epoch_idx")
-        ]
+        self.feat_cols = [c for c in X_df.columns if c not in META_COLS and c != "target"]
 
         baseline_df = X_df[X_df["condition"] == "lo"]
         if baseline_df.empty:
@@ -280,6 +276,16 @@ def plot_cm(cm: np.ndarray, labels: list[str], path: str, title: str) -> None:
     plt.close(fig)
 
 
+def predict_scores(model, X: np.ndarray) -> np.ndarray:
+    if hasattr(model, "predict_proba"):
+        proba = model.predict_proba(X)
+        if proba.ndim == 2 and proba.shape[1] >= 2:
+            return proba[:, 1]
+    if hasattr(model, "decision_function"):
+        return np.asarray(model.decision_function(X), dtype=float)
+    return np.asarray(model.predict(X), dtype=float)
+
+
 def process_single_fold(
     fold_i: int,
     train_idx: np.ndarray,
@@ -289,6 +295,7 @@ def process_single_fold(
     feature_sets: dict[str, list[str]],
     zip_folds: bool,
     keep_folds: bool,
+    tune: bool = False,
 ) -> tuple[int, list[dict]]:
     summary: list[dict] = []
     t0 = time.time()
@@ -310,22 +317,29 @@ def process_single_fold(
         shutil.rmtree(fold_dir)
     os.makedirs(fold_dir, exist_ok=True)
 
-    log(f"Fold {fold_i:02d} | test_subject={test_subj}")
+    log(f"Fold {fold_i:02d} | test_subject={test_subj} | Tune={tune}")
 
-    train_feat, train_meta = prepare_wide_features(train_df)
-    test_feat, test_meta = prepare_wide_features(test_df)
+    # Scale using SubjectRobustScaler
+    scaler = SubjectRobustScaler().fit(train_df)
+    train_scaled = scaler.transform(train_df)
+    test_scaled = scaler.transform(test_df)
 
-    meta_keep = [c for c in ["subject", "condition", "task", "trial"] if c in train_meta.columns]
-    train_wide = train_meta[meta_keep].copy()
-    test_wide = test_meta[meta_keep].copy()
-
-    for c in train_feat.columns:
-        train_wide[c] = train_feat[c].values
-    for c in test_feat.columns:
-        test_wide[c] = test_feat[c].values
+    # Balance classes by undersampling train_scaled
+    counts = train_scaled["target"].value_counts()
+    minority = counts.min()
+    rng = np.random.default_rng(RANDOM_SEED + fold_i)
+    idx_parts = []
+    for cls in sorted(counts.index.tolist()):
+        cls_idx = train_scaled[train_scaled["target"] == cls].index.to_numpy()
+        if len(cls_idx) > minority:
+            cls_idx = rng.choice(cls_idx, size=minority, replace=False)
+        idx_parts.append(cls_idx)
+    bal_idx = np.concatenate(idx_parts)
+    rng.shuffle(bal_idx)
+    train_bal = train_scaled.loc[bal_idx].reset_index(drop=True)
 
     for fs_name, preset_feats in feature_sets.items():
-        feats = [f for f in preset_feats if f in train_wide.columns and f in test_wide.columns]
+        feats = [f for f in preset_feats if f in train_bal.columns]
         if len(feats) < 3:
             continue
 
@@ -333,60 +347,96 @@ def process_single_fold(
         os.makedirs(strat_dir, exist_ok=True)
         pd.Series(feats, name="feature").to_csv(os.path.join(strat_dir, "selected_features.csv"), index=False)
 
-        train_sel = train_wide[meta_keep + feats].copy()
-        test_sel = test_wide[meta_keep + feats].copy()
+        Xtr_bal = train_bal[feats].copy()
+        ytr_bal = train_bal["target"].copy()
+        sub_bal = train_bal["subject"].copy()
 
-        scaler = SubjectRobustScaler().fit(train_sel)
-        train_norm = scaler.transform(train_sel)
-        test_norm = scaler.transform(test_sel)
+        Xte = test_scaled[feats].copy()
+        yte = test_scaled["target"].copy()
 
-        y_train = train_norm["condition"].map(LABEL_MAP).astype(int).values
-        y_test = test_norm["condition"].map(LABEL_MAP).astype(int).values
-
-        if np.unique(y_train).size < 2 or np.unique(y_test).size < 2:
-            continue
-
-        X_train = np.nan_to_num(train_norm[feats].to_numpy(dtype=float))
-        X_test = np.nan_to_num(test_norm[feats].to_numpy(dtype=float))
-
-        idx_hi = np.where(y_train == 1)[0]
-        idx_lo = np.where(y_train == 0)[0]
-        n_min = min(len(idx_hi), len(idx_lo))
-        if n_min < 5:
-            continue
-
-        rng = np.random.default_rng(RANDOM_SEED + fold_i)
-        sel_hi = rng.choice(idx_hi, n_min, replace=False)
-        sel_lo = rng.choice(idx_lo, n_min, replace=False)
-        sel_idx = np.concatenate([sel_hi, sel_lo])
-        rng.shuffle(sel_idx)
-
-        X_train_b = X_train[sel_idx]
-        y_train_b = y_train[sel_idx]
-
-        scaler_std = StandardScaler().fit(X_train_b)
-
-        for model_name, model in ALGORITHMS:
+        for model_name, base_clf in ALGORITHMS:
             try:
-                clf = clone(model)
+                # 1. Scale standard scaled models
                 if model_name in NEEDS_STANDARD_SCALER:
-                    Xtr = scaler_std.transform(X_train_b)
-                    Xte = scaler_std.transform(X_test)
+                    std_scaler = StandardScaler()
+                    Xtr_train = std_scaler.fit_transform(Xtr_bal)
+                    Xte_test = std_scaler.transform(Xte)
+                    joblib.dump(std_scaler, os.path.join(strat_dir, f"scaler_{model_name}.joblib"))
                 else:
-                    Xtr = X_train_b
-                    Xte = X_test
+                    Xtr_train = Xtr_bal.to_numpy()
+                    Xte_test = Xte.to_numpy()
 
-                clf.fit(Xtr, y_train_b)
-                pred = clf.predict(Xte)
-                ba = balanced_accuracy_score(y_test, pred)
+                # Ensure C-contiguous float64 memory layout to prevent OpenBLAS striding/GEMM segfaults on Windows
+                Xtr_train = np.ascontiguousarray(Xtr_train, dtype=float)
+                Xte_test = np.ascontiguousarray(Xte_test, dtype=float)
 
-                auc = np.nan
-                if np.unique(y_test).size == 2 and hasattr(clf, "predict_proba"):
-                    auc = float(roc_auc_score(y_test, clf.predict_proba(Xte)[:, 1]))
+                # 2. Hyperparameter tuning
+                if tune:
+                    n_unique_groups = len(np.unique(sub_bal))
+                    inner_cv = GroupKFold(n_splits=min(5, n_unique_groups))
+                    
+                    if model_name == "LDA":
+                        estimator = LinearDiscriminantAnalysis(solver='lsqr')
+                        param_grid = {"shrinkage": [None, "auto", 0.1, 0.5, 0.9]}
+                    elif model_name == "LogRegL1":
+                        estimator = LogisticRegression(penalty="l1", solver="liblinear", class_weight="balanced", random_state=RANDOM_SEED, max_iter=2000)
+                        param_grid = {"C": [0.01, 0.1, 1.0, 10.0]}
+                    elif model_name == "RF":
+                        estimator = RandomForestClassifier(n_estimators=200, random_state=RANDOM_SEED, n_jobs=1)
+                        param_grid = {"max_depth": [5, 10, None], "min_samples_split": [2, 5, 10]}
+                    elif model_name == "LightGBM":
+                        estimator = LGBMClassifier(random_state=RANDOM_SEED, verbosity=-1, n_jobs=1)
+                        param_grid = {"learning_rate": [0.01, 0.05, 0.1], "max_depth": [3, 5, -1]}
+                    else:
+                        raise ValueError(f"Unknown model: {model_name}")
 
-                cm = confusion_matrix(y_test, pred)
-                plot_cm(cm, ["lo", "hi"], os.path.join(strat_dir, f"cm_{model_name}.png"), f"{fs_name} | {model_name}")
+                    grid = GridSearchCV(
+                        estimator=estimator,
+                        param_grid=param_grid,
+                        scoring="balanced_accuracy",
+                        cv=inner_cv,
+                        n_jobs=1,
+                    )
+                    grid.fit(Xtr_train, ytr_bal, groups=sub_bal)
+                    clf = grid.best_estimator_
+                    best_params = grid.best_params_
+                else:
+                    best_params = {}
+                    clf = clone(base_clf)
+                    clf.fit(Xtr_train, ytr_bal)
+
+                # 3. Decision threshold tuning
+                train_scores = predict_scores(clf, Xtr_train)
+                if tune:
+                    threshold_grid = [0.3, 0.35, 0.4, 0.45, 0.5, 0.55, 0.6, 0.65, 0.7]
+                    best_thresh = 0.5
+                    best_train_acc = -1.0
+                    for th in threshold_grid:
+                        train_preds = (train_scores >= th).astype(int)
+                        train_acc = balanced_accuracy_score(ytr_bal, train_preds)
+                        if train_acc > best_train_acc:
+                            best_train_acc = train_acc
+                            best_thresh = th
+                else:
+                    best_thresh = 0.5
+
                 joblib.dump(clf, os.path.join(strat_dir, f"model_{model_name}.joblib"))
+
+                # 4. Evaluate on test fold
+                test_scores = predict_scores(clf, Xte_test)
+                preds = (test_scores >= best_thresh).astype(int)
+
+                ba = balanced_accuracy_score(yte, preds)
+                try:
+                    if len(np.unique(yte)) > 1:
+                        auc_val = float(roc_auc_score(yte, test_scores))
+                    else:
+                        auc_val = 0.5
+                except Exception:
+                    auc_val = 0.5
+
+                cm = confusion_matrix(yte, preds, labels=[0, 1])
+                plot_cm(cm, ["lo", "hi"], os.path.join(strat_dir, f"cm_{model_name}.png"), f"{fs_name} | {model_name}")
 
                 summary.append(
                     {
@@ -396,9 +446,11 @@ def process_single_fold(
                         "n_features": len(feats),
                         "model": model_name,
                         "balanced_acc": round(float(ba), 4),
-                        "auc": round(float(auc), 4) if np.isfinite(auc) else np.nan,
-                        "n_train": int(len(Xtr)),
-                        "n_test": int(len(Xte)),
+                        "auc": round(float(auc_val), 4),
+                        "n_train": int(len(Xtr_train)),
+                        "n_test": int(len(Xte_test)),
+                        "best_params": json.dumps(best_params),
+                        "best_threshold": float(best_thresh),
                     }
                 )
             except Exception as exc:
@@ -413,7 +465,6 @@ def process_single_fold(
         }, fh, indent=2)
 
     if zip_folds:
-        # Create archive in the zips folder
         zip_target = os.path.join(zips_dir, os.path.basename(fold_dir))
         zip_path = shutil.make_archive(zip_target, "zip", fold_dir)
         log(f"Fold {fold_i:02d} zipped to {zip_path}")
@@ -447,11 +498,16 @@ def train_loso(
     resume: bool = False,
     task_name: str | None = None,
     w1_limit: int = 100,
+    tune: bool = False,
 ) -> pd.DataFrame | None:
     os.makedirs(out_dir, exist_ok=True)
 
-    feat_df, _ = prepare_wide_features(df)
-    feature_sets = load_precomputed_feature_sets(list(feat_df.columns), hboot_w1_path=hboot_w1_path, w1_limit=w1_limit)
+    # Pivot narrow feature table to wide format once at the start of train_loso
+    log("Pivoting feature table to wide format...")
+    wide_feats, wide_meta = prepare_wide_features(df)
+    df = pd.concat([wide_meta, wide_feats], axis=1)
+
+    feature_sets = load_precomputed_feature_sets(list(wide_feats.columns), hboot_w1_path=hboot_w1_path, w1_limit=w1_limit)
     if not feature_sets:
         log("No feature sets available. Run SAM40 redundancy/W1/hboot stages first.")
         return None
@@ -486,6 +542,7 @@ def train_loso(
                 feature_sets=feature_sets,
                 zip_folds=zip_folds,
                 keep_folds=keep_folds,
+                tune=tune,
             )
         )
 
@@ -590,10 +647,13 @@ def main() -> None:
     parser.add_argument("--resume", action="store_true", default=False, help="Resume from previous incomplete run")
     parser.add_argument("--by-task", action="store_true", default=False, help="Run classification per-task and average")
     parser.add_argument("--w1-limit", type=int, default=100, help="Cap W1 feature set to top-N by delta_shift (default: 100)")
+    parser.add_argument("--tune", action="store_true", default=False, help="Tune model hyperparameters and decision thresholds fold-locally")
     args = parser.parse_args()
 
     features_path = resolve_cli_path(args.features)
     out_dir = resolve_cli_path(args.out)
+    if args.tune and args.out == DEFAULT_OUT_DIR:
+        out_dir = os.path.join(DATASET_ROOT, "runs", "loso_standard_tuned", "outputs")
     hboot_path = resolve_cli_path(args.hboot_w1_path)
 
     df = load_features(features_path)
@@ -616,6 +676,7 @@ def main() -> None:
                 resume=bool(args.resume),
                 task_name=t_name,
                 w1_limit=args.w1_limit,
+                tune=bool(args.tune),
             )
             if summary_df is not None and not summary_df.empty:
                 summary_df["eval_task"] = t_name
@@ -665,6 +726,7 @@ def main() -> None:
             hboot_w1_path=hboot_path,
             resume=bool(args.resume),
             w1_limit=args.w1_limit,
+            tune=bool(args.tune),
         )
 
 

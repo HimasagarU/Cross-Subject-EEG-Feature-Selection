@@ -42,11 +42,13 @@ from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
 from sklearn.ensemble import AdaBoostClassifier, HistGradientBoostingClassifier, RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import balanced_accuracy_score, roc_auc_score
-from sklearn.model_selection import LeaveOneGroupOut
+from sklearn.model_selection import LeaveOneGroupOut, GroupKFold, GridSearchCV
 from sklearn.neighbors import KNeighborsClassifier
 from sklearn.preprocessing import StandardScaler
 from sklearn.svm import SVC
 from lightgbm import LGBMClassifier
+import warnings
+warnings.filterwarnings("ignore", category=UserWarning, module="sklearn.utils.validation", message=".*X does not have valid feature names.*")
 
 try:
     from xgboost import XGBClassifier  # type: ignore
@@ -490,6 +492,93 @@ def predict_scores(model, X):
     return np.asarray(model.predict(X), dtype=float)
 
 
+def tune_feature_selection(
+    X_tr: pd.DataFrame,
+    meta_tr: pd.DataFrame,
+    y_tr: pd.Series,
+    max_pairs: Optional[int] = None,
+    w1_scale: bool = True,
+    min_delta_sep_abs: float = 0.05,
+    w1_j_max: float = 1.0,
+    w1_j_threshold_mode: str = "dynamic",
+) -> Tuple[int, float]:
+    best_score = -1.0
+    best_min_feats = 30
+    best_q = 0.75
+    
+    logo_inner = LeaveOneGroupOut()
+    groups_inner = meta_tr["subject"].to_numpy()
+    
+    inner_splits = list(logo_inner.split(X_tr, y_tr, groups=groups_inner))
+    if len(inner_splits) > 3:
+        # systematic selection of 3 splits to ensure speed
+        step = len(inner_splits) // 3
+        inner_splits = [inner_splits[i * step] for i in range(3)]
+        
+    for min_feats in [20, 30, 40]:
+        for q in [0.5, 0.6, 0.7, 0.8]:
+            inner_scores = []
+            for inner_tr_idx, inner_te_idx in inner_splits:
+                in_tr_meta = meta_tr.iloc[inner_tr_idx].reset_index(drop=True)
+                in_te_meta = meta_tr.iloc[inner_te_idx].reset_index(drop=True)
+                in_X_tr = X_tr.iloc[inner_tr_idx].reset_index(drop=True)
+                in_X_te = X_tr.iloc[inner_te_idx].reset_index(drop=True)
+                in_y_tr = y_tr.iloc[inner_tr_idx].reset_index(drop=True)
+                in_y_te = y_tr.iloc[inner_te_idx].reset_index(drop=True)
+                
+                in_tr_std = in_X_tr.std(ddof=1)
+                k_cols = in_tr_std[in_tr_std > 0].index.tolist()
+                if not k_cols:
+                    continue
+                
+                # First pass W1 ranking
+                if w1_scale:
+                    scaler = StandardScaler()
+                    in_X_tr_w1 = pd.DataFrame(scaler.fit_transform(in_X_tr[k_cols]), columns=k_cols)
+                else:
+                    in_X_tr_w1 = in_X_tr[k_cols].copy()
+                    
+                w1_m_pre = compute_w1_metrics(in_X_tr_w1, in_tr_meta, k_cols, max_pairs=100)
+                preselected_in = select_w1_features(
+                    w1_m_pre,
+                    top_k=100,
+                    use_threshold_rule=True,
+                    min_delta_sep_abs=min_delta_sep_abs,
+                    j_max=w1_j_max,
+                    j_threshold_mode=w1_j_threshold_mode,
+                    j_quantile=q,
+                )
+                if not preselected_in:
+                    continue
+                
+                # Redundancy prune
+                pruned_in, _ = redundancy_prune_features(
+                    in_X_tr[preselected_in],
+                    min_features_after_pruning=min_feats,
+                    thresh_range=(0.05, 0.30),
+                    thresh_step=0.01,
+                )
+                if not pruned_in:
+                    continue
+                    
+                normalizer_in = SubjectBaselineNormalizer().fit(in_X_tr[pruned_in], in_tr_meta)
+                X_tr_in_n = normalizer_in.transform(in_X_tr[pruned_in], in_tr_meta)
+                X_te_in_n = normalizer_in.transform(in_X_te[pruned_in], in_te_meta)
+                
+                clf_in = LinearDiscriminantAnalysis(solver='lsqr', shrinkage='auto')
+                clf_in.fit(X_tr_in_n, in_y_tr)
+                pred_in = clf_in.predict(X_te_in_n)
+                inner_scores.append(balanced_accuracy_score(in_y_te, pred_in))
+                
+            if inner_scores:
+                mean_sc = np.mean(inner_scores)
+                if mean_sc > best_score:
+                    best_score = mean_sc
+                    best_min_feats = min_feats
+                    best_q = q
+    return best_min_feats, best_q
+
+
 def run_loso(
     df: pd.DataFrame,
     outdir: str,
@@ -503,6 +592,7 @@ def run_loso(
     w1_j_quantile: float = 0.75,
     pre_w1_top_k: int = 0,
     w1_scale: bool = True,
+    tune: bool = False,
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:
     feat_df, meta_df = prepare_wide_features(df)
     if "condition" not in meta_df.columns or "subject" not in meta_df.columns:
@@ -544,7 +634,7 @@ def run_loso(
 
         test_subj = str(test_meta["subject"].iloc[0])
         test_subj_safe = safe_id(test_subj)
-        log(f"Fold {fold + 1}/{len(np.unique(groups))} | test_subject={test_subj}")
+        log(f"Fold {fold + 1}/{len(np.unique(groups))} | test_subject={test_subj} | Tune={tune}")
 
         # Guard invalid folds early.
         if y_train.nunique() < 2 or y_test.nunique() < 2:
@@ -573,6 +663,23 @@ def run_loso(
         X_train_n = normalizer.transform(X_train, train_meta)
         X_test_n = normalizer.transform(X_test, test_meta)
 
+        if tune:
+            log(f"  [Tuning FS] running fold-local inner GroupKFold feature selection tuning...")
+            opt_min_feats, opt_q = tune_feature_selection(
+                X_train_n,
+                train_meta,
+                y_train,
+                max_pairs=max_pairs,
+                w1_scale=w1_scale,
+                min_delta_sep_abs=min_delta_sep_abs,
+                w1_j_max=w1_j_max,
+                w1_j_threshold_mode=w1_j_threshold_mode,
+            )
+            log(f"  [Tuning FS] Selected best min_features_after_pruning={opt_min_feats}, w1_j_quantile={opt_q:.2f}")
+        else:
+            opt_min_feats = min_features_after_pruning
+            opt_q = w1_j_quantile
+
         # Fold-local scaling for W1 ranking only (train-derived stats only).
         if w1_scale:
             w1_scaler = StandardScaler()
@@ -597,7 +704,7 @@ def run_loso(
             min_delta_sep_abs=min_delta_sep_abs,
             j_max=w1_j_max,
             j_threshold_mode=w1_j_threshold_mode,
-            j_quantile=w1_j_quantile,
+            j_quantile=opt_q,
         )
         if len(preselected) == 0:
             if not w1_metrics_pre.empty:
@@ -616,7 +723,7 @@ def run_loso(
         # Redundancy pruning on the W1 candidate pool (TRAIN only).
         pruned_features, prune_info = redundancy_prune_features(
             X_train_pool,
-            min_features_after_pruning=min_features_after_pruning,
+            min_features_after_pruning=opt_min_feats,
             thresh_range=(0.05, 0.30),
             thresh_step=0.01,
         )
@@ -634,9 +741,9 @@ def run_loso(
             top_k=top_k,
             use_threshold_rule=use_threshold_rule,
             min_delta_sep_abs=min_delta_sep_abs,
-            w1_j_max=w1_j_max,
-            w1_j_threshold_mode=w1_j_threshold_mode,
-            w1_j_quantile=w1_j_quantile,
+            j_max=w1_j_max,
+            j_threshold_mode=w1_j_threshold_mode,
+            j_quantile=opt_q,
         )
         if len(selected) == 0:
             if top_k > 0:
@@ -661,7 +768,7 @@ def run_loso(
                     "min_delta_sep_abs": float(min_delta_sep_abs),
                     "w1_j_max": float(w1_j_max),
                     "w1_j_threshold_mode": str(w1_j_threshold_mode),
-                    "w1_j_quantile": float(np.clip(w1_j_quantile, 0.0, 1.0)),
+                    "w1_j_quantile": float(opt_q),
                     "selected_feature_count": len(selected),
                     "selected_features": selected,
                 },
@@ -676,32 +783,92 @@ def run_loso(
         # 4) Balance training data only.
         X_train_bal_df = pd.DataFrame(X_train_np, columns=selected)
         X_train_bal_df["__y__"] = y_train.values
-        X_bal_df, y_bal = undersample_training_set(X_train_bal_df[selected], y_train)
+        X_train_bal_df["__subject__"] = train_meta["subject"].values
+        X_bal_df, y_bal = undersample_training_set(X_train_bal_df[selected + ["__subject__"]], y_train)
+        
+        # Keep sub_bal for GroupKFold tuning
+        sub_bal = X_bal_df["__subject__"].copy()
+        X_bal_df = X_bal_df[selected].copy()
+        
         y_bal = y_bal.astype(int)
         if y_bal.nunique() < 2:
             log(f"  [SKIP] Subject {test_subj}: single class after undersampling")
             continue
 
         # 5) Train each classifier.
-        for model_name, model in ALGORITHMS:
+        for model_name, base_clf in ALGORITHMS:
             try:
-                clf = clone(model)
-
                 Xb = X_bal_df.copy()
                 Xt = pd.DataFrame(X_test_np, columns=selected)
 
                 if model_name in NEED_STANDARD_SCALER:
                     scaler = StandardScaler()
-                    Xb = pd.DataFrame(scaler.fit_transform(Xb), columns=selected)
-                    Xt = pd.DataFrame(scaler.transform(Xt), columns=selected)
+                    Xtr_train = scaler.fit_transform(Xb)
+                    Xte_test = scaler.transform(Xt)
+                else:
+                    Xtr_train = Xb.to_numpy()
+                    Xte_test = Xt.to_numpy()
 
-                clf.fit(Xb, y_bal)
-                pred = clf.predict(Xt)
-                scores = predict_scores(clf, Xt)
+                # Ensure C-contiguous float64 memory layout to prevent OpenBLAS striding/GEMM segfaults on Windows
+                Xtr_train = np.ascontiguousarray(Xtr_train, dtype=float)
+                Xte_test = np.ascontiguousarray(Xte_test, dtype=float)
+
+                # Classifier parameter tuning inside fold
+                if tune:
+                    n_unique_groups = len(np.unique(sub_bal))
+                    inner_cv = GroupKFold(n_splits=min(5, n_unique_groups))
+                    
+                    if model_name == "LDA":
+                        estimator = LinearDiscriminantAnalysis(solver='lsqr')
+                        param_grid = {"shrinkage": [None, "auto", 0.1, 0.5, 0.9]}
+                    elif model_name == "LogRegL1":
+                        estimator = LogisticRegression(penalty="l1", solver="liblinear", class_weight="balanced", random_state=RANDOM_SEED, max_iter=2000)
+                        param_grid = {"C": [0.01, 0.1, 1.0, 10.0]}
+                    elif model_name == "RF":
+                        estimator = RandomForestClassifier(n_estimators=200, random_state=RANDOM_SEED, n_jobs=1)
+                        param_grid = {"max_depth": [5, 10, None], "min_samples_split": [2, 5, 10]}
+                    elif model_name == "LightGBM":
+                        estimator = LGBMClassifier(random_state=RANDOM_SEED, verbosity=-1, n_jobs=1)
+                        param_grid = {"learning_rate": [0.01, 0.05, 0.1], "max_depth": [3, 5, -1]}
+                    else:
+                        raise ValueError(f"Unknown model: {model_name}")
+
+                    grid = GridSearchCV(
+                        estimator=estimator,
+                        param_grid=param_grid,
+                        scoring="balanced_accuracy",
+                        cv=inner_cv,
+                        n_jobs=1,
+                    )
+                    grid.fit(Xtr_train, y_bal, groups=sub_bal)
+                    clf = grid.best_estimator_
+                    best_params = grid.best_params_
+                else:
+                    best_params = {}
+                    clf = clone(base_clf)
+                    clf.fit(Xtr_train, y_bal)
+
+                # Decision threshold tuning
+                train_scores = predict_scores(clf, Xtr_train)
+                if tune:
+                    threshold_grid = [0.3, 0.35, 0.4, 0.45, 0.5, 0.55, 0.6, 0.65, 0.7]
+                    best_thresh = 0.5
+                    best_train_acc = -1.0
+                    for th in threshold_grid:
+                        train_preds = (train_scores >= th).astype(int)
+                        train_acc = balanced_accuracy_score(y_bal, train_preds)
+                        if train_acc > best_train_acc:
+                            best_train_acc = train_acc
+                            best_thresh = th
+                else:
+                    best_thresh = 0.5
+
+                test_scores = predict_scores(clf, Xte_test)
+                pred = (test_scores >= best_thresh).astype(int)
 
                 bal_acc = balanced_accuracy_score(y_test, pred)
                 try:
-                    auc = roc_auc_score(y_test, scores)
+                    auc = roc_auc_score(y_test, test_scores)
                 except Exception:
                     auc = np.nan
 
@@ -720,6 +887,8 @@ def run_loso(
                         "auc": float(auc) if np.isfinite(auc) else np.nan,
                         "prune_threshold": float(prune_info.get("threshold", np.nan)) if prune_info.get("threshold") is not None else np.nan,
                         "n_clusters": int(prune_info.get("n_clusters", 0)),
+                        "best_params": json.dumps(best_params),
+                        "best_threshold": float(best_thresh),
                     }
                 )
             except Exception as e:
@@ -753,6 +922,8 @@ def run_loso(
         "auc",
         "prune_threshold",
         "n_clusters",
+        "best_params",
+        "best_threshold",
     ]
     summary_df = pd.DataFrame(rows, columns=summary_columns)
     selected_df = pd.DataFrame(fold_selected_records, columns=["fold", "test_subject", "feature"])
@@ -827,10 +998,20 @@ def main() -> None:
         default=0.70,
         help="Fold-frequency threshold for stable feature reporting (e.g., 0.70 = 70 percent of folds).",
     )
+    parser.add_argument(
+        "--tune",
+        action="store_true",
+        default=False,
+        help="Tune model hyperparameters, decision thresholds, and feature selection parameters fold-locally",
+    )
     args = parser.parse_args()
 
-    ensure_dir(args.outdir)
-    init_file_logger(args.outdir)
+    out_dir = args.outdir
+    if args.tune and args.outdir == DEFAULT_OUTDIR:
+        out_dir = os.path.join(DATASET_ROOT, "runs", "loso_leakage_free_tuned", "outputs")
+
+    ensure_dir(out_dir)
+    init_file_logger(out_dir)
 
     log("=" * 60)
     log("SAM40 LEAKAGE-FREE LOSO CLASSIFICATION")
@@ -846,7 +1027,7 @@ def main() -> None:
 
     summary_df, selected_df = run_loso(
         df=df,
-        outdir=args.outdir,
+        outdir=out_dir,
         top_k=args.top_k,
         min_features_after_pruning=args.min_features_after_pruning,
         max_pairs=None if args.max_pairs <= 0 else args.max_pairs,
@@ -857,17 +1038,18 @@ def main() -> None:
         w1_j_quantile=float(args.w1_j_quantile),
         pre_w1_top_k=int(args.pre_w1_top_k),
         w1_scale=not bool(args.no_w1_scaling),
+        tune=bool(args.tune),
     )
 
     timestamp = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
-    summary_path = os.path.join(args.outdir, f"loso_summary_leakage_free_{timestamp}.csv")
-    selected_path = os.path.join(args.outdir, f"selected_features_by_fold_{timestamp}.csv")
-    aggregate_path = os.path.join(args.outdir, f"loso_aggregate_leakage_free_{timestamp}.csv")
-    feature_freq_path = os.path.join(args.outdir, f"feature_frequency_leakage_free_{timestamp}.csv")
+    summary_path = os.path.join(out_dir, f"loso_summary_leakage_free_{timestamp}.csv")
+    selected_path = os.path.join(out_dir, f"selected_features_by_fold_{timestamp}.csv")
+    aggregate_path = os.path.join(out_dir, f"loso_aggregate_leakage_free_{timestamp}.csv")
+    feature_freq_path = os.path.join(out_dir, f"feature_frequency_leakage_free_{timestamp}.csv")
     stable_tag = int(round(float(args.stability_threshold) * 100.0))
-    stable_path = os.path.join(args.outdir, f"stable_features_{stable_tag}pct_{timestamp}.csv")
+    stable_path = os.path.join(out_dir, f"stable_features_{stable_tag}pct_{timestamp}.csv")
     
-    manifest_dir = os.path.join(os.path.dirname(args.outdir), "manifests")
+    manifest_dir = os.path.join(os.path.dirname(out_dir), "manifests")
     ensure_dir(manifest_dir)
     manifest_path = os.path.join(manifest_dir, f"manifest_{timestamp}.json")
 
@@ -927,7 +1109,7 @@ def main() -> None:
     agg.to_csv(aggregate_path, index=False)
 
     # ── Beautiful Publication-Ready Boxplot + Swarmplot ─────────────
-    boxplot_path = os.path.join(args.outdir, "loso_summary_boxplot.png")
+    boxplot_path = os.path.join(out_dir, "loso_summary_boxplot.png")
     try:
         import matplotlib
         matplotlib.use("Agg")
@@ -979,7 +1161,7 @@ def main() -> None:
         "script_path": os.path.abspath(__file__),
         "created_at_utc": datetime.utcnow().isoformat(),
         "input_features": args.features,
-        "outdir": args.outdir,
+        "outdir": out_dir,
         "top_k": args.top_k,
         "selection_order": "w1_then_redundancy",
         "pre_w1_top_k": int(args.pre_w1_top_k),
@@ -992,6 +1174,7 @@ def main() -> None:
         "w1_j_threshold_mode": str(args.w1_j_threshold_mode),
         "w1_j_quantile": float(np.clip(args.w1_j_quantile, 0.0, 1.0)),
         "stability_threshold": float(np.clip(args.stability_threshold, 0.0, 1.0)),
+        "tune": bool(args.tune),
         "n_folds": int(summary_df["fold"].nunique()) if not summary_df.empty else 0,
         "n_models": int(summary_df["model"].nunique()) if not summary_df.empty else 0,
         "n_stable_features": int(len(stable_df)),
